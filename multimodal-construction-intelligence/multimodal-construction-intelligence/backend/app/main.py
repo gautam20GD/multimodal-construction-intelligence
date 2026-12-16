@@ -91,7 +91,11 @@ class Assistant(BaseModel):
 @app.post("/api/assistant")
 async def assistant(p:Assistant):
     try: answer=await ask(f"Project context: {p.project_context or 'Not supplied'}\nWeather/site conditions: {p.weather_context or 'Not supplied'}\nQuestion: {p.question}")
-    except httpx.HTTPError: raise HTTPException(502,"AI provider request failed.")
+    except httpx.HTTPStatusError as e:
+        code=e.response.status_code
+        hints={400:"Check model and request configuration.",401:"Check API key.",403:"Check API key permissions and regional availability.",404:"Check model name and base URL.",429:"Provider quota or rate limit reached."}
+        raise HTTPException(502,f"AI provider HTTP {code}. {hints.get(code, 'Provider temporarily unavailable.')}")
+    except httpx.HTTPError: raise HTTPException(502,"AI provider network request failed.")
     return {"answer":answer,"mode":"ai" if s.ai_api_key else "demo-mode","disclaimer":"Verify safety-critical, structural, legal and valuation decisions with qualified professionals."}
 
 @app.get("/api/weather")
