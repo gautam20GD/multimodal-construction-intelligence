@@ -1,6 +1,6 @@
 from pathlib import Path
 from typing import Optional, Literal
-import uuid, httpx
+import uuid, httpx, os
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -14,6 +14,7 @@ app.add_middleware(CORSMiddleware,allow_origins=s.origins,allow_credentials=True
 
 @app.on_event("startup")
 def startup():
+    if os.getenv("VERCEL"): return
     db.init_db()
     (Path(__file__).resolve().parent.parent/s.upload_dir).mkdir(parents=True,exist_ok=True)
 
@@ -26,19 +27,24 @@ async def analyze_api(mode: Literal["safety","crack","general"]=Form("general"),
     if image:
         mime=image.content_type or ""
         if mime not in ("image/jpeg","image/png","image/webp"): raise HTTPException(415,"Upload a JPG, PNG or WEBP image.")
-        b=await image.read()
-        if len(b)>s.max_upload_mb*1024*1024: raise HTTPException(413,f"Image exceeds {s.max_upload_mb} MB.")
+        b=await image.read(min(s.max_upload_mb, 3 if os.getenv("VERCEL") else s.max_upload_mb)*1024*1024+1)
+        if len(b)>min(s.max_upload_mb, 3 if os.getenv("VERCEL") else s.max_upload_mb)*1024*1024: raise HTTPException(413,f"Image exceeds {s.max_upload_mb} MB.")
         try:
             from PIL import Image
             import io
             im=Image.open(io.BytesIO(b)); im.verify()
         except Exception: raise HTTPException(400,"Invalid image file.")
         ext={"image/jpeg":".jpg","image/png":".png","image/webp":".webp"}[mime]
-        (Path(__file__).resolve().parent.parent/s.upload_dir/(uuid.uuid4().hex+ext)).write_bytes(b)
+        if not os.getenv("VERCEL"):
+            (Path(__file__).resolve().parent.parent/s.upload_dir/(uuid.uuid4().hex+ext)).write_bytes(b)
     try: data,model=await analyze(mode,text,project_data,b,mime)
     except httpx.HTTPStatusError as e: raise HTTPException(502,f"AI provider returned HTTP {e.response.status_code}. Check backend configuration.")
     except (httpx.HTTPError,ValueError,KeyError): raise HTTPException(502,"AI provider failed or returned invalid JSON.")
-    aid,now=db.save(mode,data)
+    if os.getenv("VERCEL"):
+        from datetime import datetime, timezone
+        aid,now=None,datetime.now(timezone.utc).isoformat()
+    else:
+        aid,now=db.save(mode,data)
     return {**data,"analysis_id":aid,"mode":mode,"model":model,"created_at":now}
 
 class Plan(BaseModel):
@@ -102,9 +108,10 @@ async def weather(city:str):
     except Exception: return {"available":False,"city":city,"message":"Live weather unavailable. Check official local meteorological service.","advisory":["Pause exposed work during lightning, unsafe wind, flooding or poor visibility.","Secure loose materials and protect excavations before rain."]}
 
 @app.get("/api/history")
-def history(): return {"items":db.listing()}
+def history(): return {"items":[],"persistent":False} if os.getenv("VERCEL") else {"items":db.listing()}
 @app.get("/api/history/{aid}")
 def history_item(aid:int):
+    if os.getenv("VERCEL"): raise HTTPException(404,"Persistent history is disabled in hosted demo.")
     x=db.get(aid)
     if not x: raise HTTPException(404,"Analysis not found.")
     return x
